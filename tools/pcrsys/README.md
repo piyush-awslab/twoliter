@@ -52,7 +52,7 @@ JSON output with predicted PCR values, keyed by PCR index:
 | 1 | Platform configuration (static per platform) |
 | 2 | Option ROM code (separator only) |
 | 3 | Option ROM configuration (separator only) |
-| 4 | Boot manager code (shim, grub, vmlinuz or UKI authenticode hashes) |
+| 4 | Boot manager code (shim, grub, vmlinuz; Rust loader and vmlinuz; or UKI Authenticode hashes) |
 | 5 | GPT partition table |
 | 6 | Resume events (separator only) |
 | 7 | Secure Boot policy (PK, KEK, db, dbx, plus shim's SbatLevel and MokListRT) |
@@ -61,11 +61,19 @@ JSON output with predicted PCR values, keyed by PCR index:
 | 11 | UKI sections and boot phases (systemd) |
 | 12 | Zero (unused) |
 | 13 | Zero (unused) |
-| 14 | Shim MOK (MokList, MokListX, MokListTrusted); zero for UKI |
+| 14 | Shim MOK (MokList, MokListX, MokListTrusted); zero for UKI and Rust boot |
 | 15 | Zero (unused) |
 
 PCRs 4 and 9 are skipped for images with A/B boot partitions since the active kernel and root hash can change.
 Images that boot a UKI directly are predicted for AWS only.
+
+The Rust chain is identified by its versioned `.brboot` section.
+Its PCR 4 model includes the firmware's loader event and the loader's single explicit kernel event.
+PCRs 7 and 14 omit shim's SBAT and MOK events.
+PCR 9 is omitted for all Rust images until the EFI LoadOptions and initrd measurements have live replay evidence.
+This omission also applies to images with one boot bank.
+The shared `bottlerocket-boot-policy` parser resolves the signed configuration using the installed BOOT partition UUID.
+Platform prediction formulas do not establish that the Rust firmware handoff works on every listed platform.
 
 ## Supported Platforms
 
@@ -97,4 +105,5 @@ JSON file containing Secure Boot variables:
 GPT-partitioned disk image containing:
 - EFI System Partition (FAT) with `/EFI/BOOT/boot{aa64,x64}.efi` (shim) and `grub{aa64,x64}.efi`
 - Boot partition (ext4) with `/vmlinuz` and `/grub/grub.cfg`, and private partition with `/bootconfig.data`
+- Or, for direct Rust boot, the Rust loader at `/EFI/BOOT/boot{aa64,x64}.efi`, with `.brboot`, `.brcfg`, and `.brvend` sections, plus the same BOOT and PRIVATE files.
 - Or, for direct UKI boot, the UKI at `/EFI/BOOT/boot{aa64,x64}.efi`

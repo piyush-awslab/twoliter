@@ -43,7 +43,7 @@ const SECURE_BOOT_VARS: [(&str, Uuid); 4] = [
 /// - VMware: uses VMware's SignatureOwner GUID for enrolled keys
 pub fn predict(ctx: &PcrContext) -> Result<Option<(PcrIndex, PcrRecord)>> {
     let shim = match &ctx.image.boot {
-        BootChain::Uki(_) => None,
+        BootChain::Uki(_) | BootChain::Rust(_) => None,
         BootChain::Grub(grub) => Some(&grub.shim),
     };
     let pcr = predict_sb_policy(ctx.efi_vars, ctx.platform, shim)?;
@@ -177,6 +177,22 @@ mod tests {
                 EfiVar::new("dbx", secdb, hex::encode(build_x509_esl())),
             ],
         }
+    }
+
+    #[test]
+    fn rust_boot_has_firmware_policy_without_shim_events() {
+        let mut m = MockCtx::with_boot(BootChain::Rust(Box::new(
+            crate::predict::test_support::mock_rust_boot(),
+        )));
+        m.efi_vars = build_efi_vars();
+        let expected = predict_sb_policy(&m.efi_vars, Platform::Aws, None).unwrap();
+        let actual = predict(&m.build(Platform::Aws)).unwrap().unwrap().1;
+        assert_eq!(actual, PcrRecord::new(expected));
+        let shim = crate::predict::test_support::mock_grub().shim;
+        assert_ne!(
+            actual,
+            PcrRecord::new(predict_sb_policy(&m.efi_vars, Platform::Aws, Some(&shim)).unwrap())
+        );
     }
 
     #[test]

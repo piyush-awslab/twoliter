@@ -10,8 +10,9 @@ use crate::predict::{extend_pcr_data, PcrContext, PcrIndex, PcrRecord, PCR_INIT_
 /// PCR 14 = extend(MokList ESL) -> extend(MokListX ESL) -> extend(MokListTrusted)
 pub fn predict(ctx: &PcrContext) -> Result<Option<(PcrIndex, PcrRecord)>> {
     let shim = match &ctx.image.boot {
-        // Direct UKI boot has no shim MOK measurements.
-        BootChain::Uki(_) => return Ok(Some((PcrIndex::Pcr14, PcrRecord::new(PCR_INIT_VAL)))),
+        BootChain::Uki(_) | BootChain::Rust(_) => {
+            return Ok(Some((PcrIndex::Pcr14, PcrRecord::new(PCR_INIT_VAL))))
+        }
         BootChain::Grub(grub) => &grub.shim,
     };
 
@@ -36,6 +37,17 @@ mod tests {
     use super::*;
     use crate::platform::Platform;
     use crate::predict::test_support::MockCtx;
+
+    #[test]
+    fn rust_boot_has_no_mok_measurements() {
+        let m = MockCtx::with_boot(BootChain::Rust(Box::new(
+            crate::predict::test_support::mock_rust_boot(),
+        )));
+        assert_eq!(
+            predict(&m.build(Platform::Aws)).unwrap().unwrap().1,
+            PcrRecord::new(PCR_INIT_VAL)
+        );
+    }
 
     #[test]
     fn test_predict() {

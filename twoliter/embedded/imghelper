@@ -56,7 +56,7 @@ VERITY_HASH_BLOCK_SIZE=4096
 SBKEYS="${HOME}/sbkeys"
 
 # Pre-emptively declare global arrays to be populated later.
-declare -a SHIM_SIGN_KEY CODE_SIGN_KEY UKI_SIGN_KEY
+declare -a SHIM_SIGN_KEY CODE_SIGN_KEY UKI_SIGN_KEY BOOTLOADER_SIGN_KEY
 
 # Reproducible identifier helpers: derive stable UUIDs, filesystem seeds, and
 # FAT volume IDs from BUILD_ID_TIMESTAMP, VARIANT, ARCH, and an id_target naming
@@ -709,14 +709,35 @@ generate_verity_root() {
   )
 }
 
+validate_rust_bootloader() {
+  [[ "${RUST_BOOTLOADER:-no}" == "yes" ]] || return 0
+  if [[ "${UEFI_SECURE_BOOT}" != "yes" || "${UKI_IMAGE}" == "yes" ||
+        "${STANDALONE_IMAGE}" == "yes" || "${ENCRYPTED_STORAGE}" == "yes" ]]; then
+    echo "rust-bootloader requires Secure Boot and the standard unencrypted partition layout" >&2
+    return 1
+  fi
+}
+
+bootloader_trust_object() {
+  local input output size uint32_t
+  input="${1:?}"
+  output="${2:?}"
+  size="$(stat -c %s "${input}")"
+  if (( size == 0 || size > 16384 )); then
+    echo "bootloader trust payload must contain 1 to 16384 bytes" >&2
+    return 1
+  fi
+  printf -v uint32_t '\\x%02x\\x%02x\\x%02x\\x%02x' \
+    $((size & 255)) $((size >> 8 & 255)) $((size >> 16 & 255)) $((size >> 24 & 255))
+  printf '%b' "${uint32_t}" >"${output}"
+  cat "${input}" >>"${output}"
+  truncate -s 16388 "${output}"
+}
+
 sbsetup_wrapup() {
   local sb_key_source
   sb_key_source="${1:?}"
 
-  # Convert certificates from PEM format (ASCII) to DER (binary). This could be
-  # done when the certificates are created, but the resulting binary files are
-  # not as nice to store in source control. Standard AMIs need `vendor` CA
-  # to embed/sign the shim and grub.
   local certs=(PK KEK db)
   if [[ "${UKI_IMAGE}" != "yes" ]]; then
     certs+=(vendor)
@@ -760,13 +781,14 @@ sbsetup_aws_profile() {
   aws sts get-caller-identity
   # Log all PKCS11 helper activity, to simplify debugging.
   export AWS_KMS_PKCS11_DEBUG=1
-  # UKI images use only the `uki-sign` identity; standard images use the
-  # `shim-sign`/`code-sign` identities. Only register the ones relevant to the
-  # image type being built so we don't reference keys that weren't provisioned.
   if [[ "${UKI_IMAGE}" == "yes" ]]; then
     UKI_SIGN_KEY+=(-c uki-sign-key -t uki-sign-key)
   else
-    SHIM_SIGN_KEY+=(-c shim-sign-key -t shim-sign-key)
+    if [[ "${RUST_BOOTLOADER:-no}" == "yes" ]]; then
+      BOOTLOADER_SIGN_KEY+=(-c bootloader-sign-key -t bootloader-sign-key)
+    else
+      SHIM_SIGN_KEY+=(-c shim-sign-key -t shim-sign-key)
+    fi
     CODE_SIGN_KEY+=(-c code-sign-key -t code-sign-key)
   fi
 
@@ -797,14 +819,17 @@ sbsetup_local_profile() {
     certutil -d "${pedb}" -L
     UKI_SIGN_KEY+=(-c uki-sign-key)
   else
-    # Generate the PKCS12 archives for import.
+    local loader_identity="shim-sign"
+    if [[ "${RUST_BOOTLOADER:-no}" == "yes" ]]; then
+      loader_identity="bootloader-sign"
+    fi
     openssl pkcs12 \
       -export \
       -passout pass: \
-      -inkey "${SBKEYS}/shim-sign.key" \
-      -in "${SBKEYS}/shim-sign.crt" \
+      -inkey "${SBKEYS}/${loader_identity}.key" \
+      -in "${SBKEYS}/${loader_identity}.crt" \
       -certfile "${SBKEYS}/db.crt" \
-      -out "${SBKEYS}/shim-sign.p12"
+      -out "${SBKEYS}/${loader_identity}.p12"
 
     openssl pkcs12 \
       -export \
@@ -814,15 +839,19 @@ sbsetup_local_profile() {
       -certfile "${SBKEYS}/vendor.crt" \
       -out "${SBKEYS}/code-sign.p12"
 
-    certutil -d "${pedb}" -A -n shim-sign-key -i "${SBKEYS}/shim-sign.crt" -t ",,P"
-    pk12util -d "${pedb}" -i "${SBKEYS}/shim-sign.p12" -W ""
+    certutil -d "${pedb}" -A -n "${loader_identity}-key" -i "${SBKEYS}/${loader_identity}.crt" -t ",,P"
+    pk12util -d "${pedb}" -i "${SBKEYS}/${loader_identity}.p12" -W ""
 
     certutil -d "${pedb}" -A -n vendor -i "${SBKEYS}/vendor.crt" -t ",,C"
     certutil -d "${pedb}" -A -n code-sign-key -i "${SBKEYS}/code-sign.crt" -t ",,P"
     pk12util -d "${pedb}" -i "${SBKEYS}/code-sign.p12" -W ""
 
     certutil -d "${pedb}" -L
-    SHIM_SIGN_KEY+=(-c shim-sign-key)
+    if [[ "${RUST_BOOTLOADER:-no}" == "yes" ]]; then
+      BOOTLOADER_SIGN_KEY+=(-c bootloader-sign-key)
+    else
+      SHIM_SIGN_KEY+=(-c shim-sign-key)
+    fi
     CODE_SIGN_KEY+=(-c code-sign-key)
   fi
 
@@ -874,6 +903,27 @@ sign_shim() {
   "${ARCH:?}-objdumpcopy" "${shim}" \
     --update-section ".vendor_cert=${SBKEYS}/vendor.obj"
   do_sign "${shim}" "${SBKEYS}/db.cer" SHIM_SIGN_KEY
+}
+
+sign_rust_bootloader() {
+  local loader marker
+  loader="${1:?}"
+  marker="${SBKEYS}/bootloader.marker"
+  rm -f "${marker}"
+  "${ARCH:?}-bottlerocket-linux-gnu-objcopy" \
+    --dump-section ".brboot=${marker}" "${loader}" "${loader}.checked" || return
+  rm "${loader}.checked"
+  if ! cmp -s "${marker}" <(printf 'BRBOOT\0\0\1\0\0\0\0\0\0\0'); then
+    echo "invalid Rust bootloader marker in ${loader}" >&2
+    return 1
+  fi
+  bootloader_trust_object "${SBKEYS}/config-sign.pubkey" "${SBKEYS}/bootloader-config.obj" || return
+  bootloader_trust_object "${SBKEYS}/vendor.cer" "${SBKEYS}/bootloader-vendor.obj" || return
+  undo_sign "${loader}" || return
+  "${ARCH:?}-objdumpcopy" "${loader}" \
+    --update-section ".brcfg=${SBKEYS}/bootloader-config.obj" \
+    --update-section ".brvend=${SBKEYS}/bootloader-vendor.obj" || return
+  do_sign "${loader}" "${SBKEYS}/db.cer" BOOTLOADER_SIGN_KEY
 }
 
 zero_shim() {

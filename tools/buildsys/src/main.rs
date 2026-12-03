@@ -355,7 +355,11 @@ fn variant_image_format(args: VariantImageFormatArgs) -> Result<()> {
         .image_format()
         .map(ImageFormat::as_str)
         .unwrap_or("raw");
-    println!("{image_format}");
+    if args.signing_profile {
+        println!("{}", manifest_info.signing_profile());
+    } else {
+        println!("{image_format}");
+    }
     Ok(())
 }
 

@@ -8,6 +8,7 @@ OVF_TEMPLATE=""
 
 EROFS_ROOT_PARTITION="no"
 UEFI_SECURE_BOOT="no"
+RUST_BOOTLOADER="no"
 IN_PLACE_UPDATES="no"
 # img2img does not currently parse `--with-encrypted-storage`,
 # `--with-ephemeral-encryption-keys` but we initialize the variables so the
@@ -37,6 +38,7 @@ for opt in "$@"; do
   --ovf-template=*) OVF_TEMPLATE="${optarg}" ;;
   --with-erofs-root-partition=*) EROFS_ROOT_PARTITION="${optarg}" ;;
   --with-uefi-secure-boot=*) UEFI_SECURE_BOOT="${optarg}" ;;
+  --with-rust-bootloader=*) RUST_BOOTLOADER="${optarg}" ;;
   --with-in-place-updates=*) IN_PLACE_UPDATES="${optarg}" ;;
   --with-standalone-image=*) STANDALONE_IMAGE="${optarg}" ;;
   --with-uki-image=*) UKI_IMAGE="${optarg}" ;;
@@ -321,6 +323,8 @@ sanity_checks \
 # repack-variant, so we cannot rely on buildsys to have already enforced these.
 # Keep this list in sync with `rpm2img` and with `validate_image_features` in
 # `tools/buildsys/src/manifest.rs`.
+validate_rust_bootloader
+
 if [[ "${STANDALONE_IMAGE}" == "yes" ]]; then
   declare -A standalone_image_conflicts=(
     [UEFI_SECURE_BOOT]="uefi-secure-boot"
@@ -595,20 +599,19 @@ fi
 
 if [[ "${UKI_IMAGE}" == "no" && "${UEFI_SECURE_BOOT}" == "yes" ]]; then
   pushd "${EFI_MOUNT}/EFI/BOOT" >/dev/null
-  # The shim was renamed to the platform-defined default boot path,
-  # `boot*.efi`, by `rpm2img`, regardless of which bootloader it
-  # chain-loads.
-  shims=(boot*.efi)
-  shim="${shims[0]}"
-  mokms=(mm*.efi)
-  mokm="${mokms[0]}"
-  grubs=(grub*.efi)
-  grub="${grubs[0]}"
-
-  # Resign the EFI artifacts.
-  sign_shim "${shim}"
-  sign_mokm "${mokm}"
-  sign_grub "${grub}"
+  loaders=(boot*.efi)
+  loader="${loaders[0]}"
+  if [[ "${RUST_BOOTLOADER}" == "yes" ]]; then
+    sign_rust_bootloader "${loader}"
+  else
+    mokms=(mm*.efi)
+    mokm="${mokms[0]}"
+    grubs=(grub*.efi)
+    grub="${grubs[0]}"
+    sign_shim "${loader}"
+    sign_mokm "${mokm}"
+    sign_grub "${grub}"
+  fi
 
   # Write the resigned artifacts back to the EFI image.
   mcopy -i "${EFI_IMAGE}" -ov "${EFI_MOUNT}/EFI/BOOT"/*.efi ::/EFI/BOOT

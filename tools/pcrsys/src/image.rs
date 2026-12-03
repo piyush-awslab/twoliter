@@ -1,6 +1,7 @@
 //! A Bottlerocket disk image: its partition table and the chain the firmware boots.
 
 use bootconfig::{Bootconfig, GrubCmdline};
+use bottlerocket_boot_policy::{BootUuid, Config};
 use ext4_view::Ext4;
 use snafu::{ensure_whatever, ResultExt};
 use std::io::{Read, Seek};
@@ -10,7 +11,7 @@ use crate::efi::EfiVars;
 use crate::error::Result;
 use crate::gpt::PartitionTable;
 use crate::pcrs;
-use crate::pe::{PeImage, Shim, Uki};
+use crate::pe::{PeImage, RustBootloader, Shim, Uki};
 use crate::platform::Platform;
 use crate::predict::{PcrContext, PcrPredictions};
 
@@ -26,6 +27,8 @@ pub enum BootChain {
     Uki(Uki),
     /// Firmware runs shim, which chain-loads GRUB, which loads vmlinuz.
     Grub(Box<Grub>),
+    /// Firmware runs the Rust loader, which authenticates a slot and loads vmlinuz.
+    Rust(Box<RustBoot>),
 }
 
 #[derive(Debug)]
@@ -34,6 +37,15 @@ pub struct Grub {
     pub grub: PeImage,
     pub vmlinuz: PeImage,
     pub cmdline: GrubCmdline,
+    pub bootconfig: Bootconfig,
+    pub partitions: BootPartitions,
+}
+
+#[derive(Debug)]
+pub struct RustBoot {
+    pub loader: RustBootloader,
+    pub vmlinuz: PeImage,
+    pub cmdline: String,
     pub bootconfig: Bootconfig,
     pub partitions: BootPartitions,
 }
@@ -61,19 +73,22 @@ impl DiskImage {
         let fallback = PeImage::parse(&diskfs::read_fallback(&esp)?)
             .whatever_context("invalid firmware fallback executable")?;
 
-        let boot = match Uki::from_pe(fallback)? {
-            Ok(uki) => BootChain::Uki(uki),
-            Err(pe) => {
-                let shim = Shim::from_pe(pe)?;
-                BootChain::Grub(Box::new(Grub::parse(disk, &gpt, &esp, shim)?))
-            }
+        let boot = match RustBootloader::from_pe(fallback)? {
+            Ok(loader) => BootChain::Rust(Box::new(RustBoot::parse(disk, &gpt, loader)?)),
+            Err(pe) => match Uki::from_pe(pe)? {
+                Ok(uki) => BootChain::Uki(uki),
+                Err(pe) => {
+                    let shim = Shim::from_pe(pe)?;
+                    BootChain::Grub(Box::new(Grub::parse(disk, &gpt, &esp, shim)?))
+                }
+            },
         };
         Ok(Self { gpt, boot })
     }
 
     pub fn predict(&self, efi_vars: &EfiVars, platform: Platform) -> Result<PcrPredictions> {
         ensure_whatever!(
-            matches!(self.boot, BootChain::Grub(_)) || platform == Platform::Aws,
+            !matches!(self.boot, BootChain::Uki(_)) || platform == Platform::Aws,
             "direct UKI prediction supports AWS only"
         );
         let ctx = PcrContext {
@@ -133,6 +148,44 @@ impl Grub {
             grub: PeImage::parse(&grub).whatever_context("invalid grub")?,
             vmlinuz: PeImage::parse(&vmlinuz).whatever_context("invalid vmlinuz")?,
             cmdline: grub_cmdline,
+            bootconfig,
+            partitions,
+        })
+    }
+}
+
+impl RustBoot {
+    fn parse<R: Read + Seek>(
+        disk: &mut R,
+        gpt: &PartitionTable,
+        loader: RustBootloader,
+    ) -> Result<Self> {
+        let (boot_a, boot_b) = gpt.boot_partitions()?;
+        let partitions = BootPartitions {
+            boot_a,
+            boot_b,
+            private: gpt.private()?,
+        };
+        let boot = diskfs::mount_ext4(disk, gpt.byte_range(boot_a)?, "BOOT-A")?;
+        let vmlinuz =
+            PeImage::parse(&read(&boot, "/vmlinuz")?).whatever_context("invalid vmlinuz")?;
+        let config = Config::parse(&read(&boot, "/grub/grub.cfg")?)
+            .whatever_context("invalid Rust boot policy")?;
+        let uuid = BootUuid::from_gpt_bytes(gpt.boot_partuuid()?.to_bytes_le());
+        let cmdline = config
+            .command_line(uuid)
+            .whatever_context("invalid Rust command line")?;
+        let bootconfig = if config.uses_bootconfig() {
+            let private = diskfs::mount_ext4(disk, gpt.byte_range(partitions.private)?, "PRIVATE")?;
+            Bootconfig::decode(&read(&private, "/bootconfig.data")?)
+                .whatever_context("invalid bootconfig.data")?
+        } else {
+            Bootconfig::default()
+        };
+        Ok(Self {
+            loader,
+            vmlinuz,
+            cmdline,
             bootconfig,
             partitions,
         })

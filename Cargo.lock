@@ -867,6 +867,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bottlerocket-boot-policy"
+version = "0.1.0"
+source = "git+https://github.com/piyush-awslab/bottlerocket-kernel-kit?rev=9f2d95133706e10a321707d5b8b62c868d447ada#9f2d95133706e10a321707d5b8b62c868d447ada"
+dependencies = [
+ "snafu 0.8.9",
+]
+
+[[package]]
 name = "bottlerocket-variant"
 version = "0.1.0"
 dependencies = [
@@ -3342,6 +3350,7 @@ dependencies = [
  "base64 0.22.1",
  "bit_field",
  "bootconfig",
+ "bottlerocket-boot-policy",
  "clap",
  "coldsnap",
  "ext4-view",

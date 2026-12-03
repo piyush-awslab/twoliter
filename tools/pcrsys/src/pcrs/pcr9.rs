@@ -25,6 +25,7 @@ const CPIO_TRAILER: &[u8] = b"07070100000000000000000000000000000000000000010000
 /// UKI extends LoadOptions and the stub-generated os-release initrd.
 pub fn predict(ctx: &PcrContext) -> Result<Option<(PcrIndex, PcrRecord)>> {
     let pcr9 = match &ctx.image.boot {
+        BootChain::Rust(_) => return Ok(None),
         BootChain::Uki(uki) => {
             let pcr = extend_pcr_data(&PCR_INIT_VAL, &uki.cmdline().load_options());
             extend_pcr_data(&pcr, &stub_generated_uki_initrd(uki.osrel())?)
@@ -103,6 +104,14 @@ mod tests {
             ..mock_grub()
         })));
         predict(&m.build(Platform::Aws)).unwrap().unwrap().1
+    }
+
+    #[test]
+    fn rust_boot_omits_pcr9_until_live_replay_is_verified() {
+        let m = MockCtx::with_boot(BootChain::Rust(Box::new(
+            crate::predict::test_support::mock_rust_boot(),
+        )));
+        assert!(predict(&m.build(Platform::Aws)).unwrap().is_none());
     }
 
     #[test]

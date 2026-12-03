@@ -9,6 +9,7 @@ OVF_TEMPLATE=""
 XFS_DATA_PARTITION="no"
 EROFS_ROOT_PARTITION="no"
 UEFI_SECURE_BOOT="no"
+RUST_BOOTLOADER="no"
 IN_PLACE_UPDATES="no"
 ENCRYPTED_STORAGE="no"
 EPHEMERAL_ENCRYPTION_KEYS="no"
@@ -36,6 +37,7 @@ for opt in "$@"; do
   --with-xfs-data-partition=*) XFS_DATA_PARTITION="${optarg}" ;;
   --with-erofs-root-partition=*) EROFS_ROOT_PARTITION="${optarg}" ;;
   --with-uefi-secure-boot=*) UEFI_SECURE_BOOT="${optarg}" ;;
+  --with-rust-bootloader=*) RUST_BOOTLOADER="${optarg}" ;;
   --with-in-place-updates=*) IN_PLACE_UPDATES="${optarg}" ;;
   --with-encrypted-storage=*) ENCRYPTED_STORAGE="${optarg}" ;;
   --with-ephemeral-encryption-keys=*) EPHEMERAL_ENCRYPTION_KEYS="${optarg}" ;;
@@ -69,6 +71,8 @@ sanity_checks \
 # repack-variant, so we cannot rely on buildsys to have already enforced these.
 # Keep this list in sync with `img2img` and with `validate_image_features` in
 # `tools/buildsys/src/manifest.rs`.
+validate_rust_bootloader
+
 if [[ "${STANDALONE_IMAGE}" == "yes" ]]; then
   declare -A standalone_image_conflicts=(
     [UEFI_SECURE_BOOT]="uefi-secure-boot"
@@ -449,10 +453,6 @@ if [[ "${ARCH}" == "x86_64" && "${UKI_IMAGE}" == "no" ]]; then
   rm -vf "${ROOT_MOUNT}"/boot/grub/*
 fi
 
-# We also need an EFI partition, formatted FAT32 with the
-# EFI binary at the correct path, e.g. /efi/boot. The bootloader
-# packages (shim and grub or UKI depending on the image
-# format) have placed their binaries in /boot/efi/EFI/BOOT.
 case "${ARCH}" in
 x86_64) efi_arch="x64" ;;
 aarch64) efi_arch="aa64" ;;
@@ -473,25 +473,35 @@ if [[ "${UKI_IMAGE}" == "no" ]]; then
 
   pushd "${EFI_MOUNT}/EFI/BOOT" >/dev/null
 
-  shim="boot${efi_arch}.efi"
-  if [[ ! -e "${shim}" ]]; then
-    echo "no shim '${shim}' on the EFI system partition" >&2
-    exit 1
-  fi
-
-  mokms=(mm*.efi)
-  mokm="${mokms[0]}"
-
-  # GRUB mode: shim chain-loads grub.
-  grubs=(grub*.efi)
-  grub="${grubs[0]}"
-  if [[ "${UEFI_SECURE_BOOT}" == "yes" ]]; then
-    sign_shim "${shim}"
-    sign_mokm "${mokm}"
-    sign_grub "${grub}"
+  if [[ "${RUST_BOOTLOADER}" == "yes" ]]; then
+    loader="brboot${efi_arch}.efi"
+    if [[ ! -f "${loader}" ]]; then
+      echo "no Rust bootloader '${loader}' on the EFI system partition" >&2
+      exit 1
+    fi
+    sign_rust_bootloader "${loader}"
+    mv "${loader}" "boot${efi_arch}.efi"
+    find . -maxdepth 1 -type f -name '*.efi' ! -name "boot${efi_arch}.efi" -delete
   else
-    zero_shim "${shim}"
-    unembed_grub "${grub}"
+    shim="boot${efi_arch}.efi"
+    if [[ ! -e "${shim}" ]]; then
+      echo "no shim '${shim}' on the EFI system partition" >&2
+      exit 1
+    fi
+
+    mokms=(mm*.efi)
+    mokm="${mokms[0]}"
+
+    grubs=(grub*.efi)
+    grub="${grubs[0]}"
+    if [[ "${UEFI_SECURE_BOOT}" == "yes" ]]; then
+      sign_shim "${shim}"
+      sign_mokm "${mokm}"
+      sign_grub "${grub}"
+    else
+      zero_shim "${shim}"
+      unembed_grub "${grub}"
+    fi
   fi
   popd >/dev/null
 fi
@@ -502,8 +512,6 @@ mkfs.vfat -I -S 512 -i "$(derive_fat_volid efi-vfat)" \
 mmd -i "${EFI_IMAGE}" ::/EFI
 mmd -i "${EFI_IMAGE}" ::/EFI/BOOT
 if [[ "${UKI_IMAGE}" == "no" ]]; then
-  # Copy the GRUB-mode loaders (shim/grub/MokManager) onto the ESP. In UKI mode
-  # there are no loaders to copy; the UKI is placed directly later.
   mcopy -i "${EFI_IMAGE}" "${EFI_MOUNT}/EFI/BOOT"/*.efi ::/EFI/BOOT
 fi
 if [[ "${UEFI_SECURE_BOOT}" == "yes" ]]; then

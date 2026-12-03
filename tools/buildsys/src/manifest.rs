@@ -645,6 +645,22 @@ impl ManifestInfo {
         self.build_variant().and_then(|b| b.image_format.as_ref())
     }
 
+    /// The signing profile required by the variant, without build-script diagnostics.
+    pub fn signing_profile(&self) -> &'static str {
+        if matches!(self.image_format(), Some(ImageFormat::Uki)) {
+            "uki"
+        } else if self
+            .build_variant()
+            .and_then(|variant| variant.image_features.as_ref())
+            .and_then(|features| features.get(&ImageFeature::RustBootloader))
+            == Some(&true)
+        {
+            "rust-bootloader"
+        } else {
+            "grub"
+        }
+    }
+
     /// Convenience method to return the image layout, if specified.
     pub fn image_layout(&self) -> Option<&ImageLayout> {
         self.build_variant().map(|b| &b.image_layout)
@@ -1324,6 +1340,7 @@ pub enum ImageFeature {
     XfsDataPartition,
     ErofsRootPartition,
     UefiSecureBoot,
+    RustBootloader,
     Fips,
     InPlaceUpdates,
     HostContainers,
@@ -1335,6 +1352,7 @@ pub enum ImageFeature {
 }
 
 const EXPERIMENTAL_IMAGE_FEATURES: &[&ImageFeature] = &[
+    &ImageFeature::RustBootloader,
     &ImageFeature::EncryptedStorage,
     &ImageFeature::StandaloneImage,
     &ImageFeature::EphemeralEncryptionKeys,
@@ -1419,6 +1437,27 @@ pub fn validate_image_features(
     // error, matching the "report all conflicts once" contract used by the
     // `standalone-image`/EIF checks below.
     let mut conflict_messages: Vec<String> = Vec::new();
+
+    if features.contains(&ImageFeature::RustBootloader) {
+        if !features.contains(&ImageFeature::UefiSecureBoot) {
+            conflict_messages
+                .push("`rust-bootloader` requires `uefi-secure-boot = true`".to_string());
+        }
+        for (incompatible, name) in [
+            (ImageFeature::EncryptedStorage, "encrypted-storage"),
+            (ImageFeature::StandaloneImage, "standalone-image"),
+        ] {
+            if features.contains(&incompatible) {
+                conflict_messages.push(format!("`rust-bootloader` is incompatible with `{name}`"));
+            }
+        }
+        if is_eif || is_uki {
+            conflict_messages.push(
+                "`rust-bootloader` requires the standard partition layout, not UKI or EIF"
+                    .to_string(),
+            );
+        }
+    }
 
     // `ephemeral-encryption-keys` only makes sense on top of encrypted
     // storage, and (since bootconfig.data can only be safely placed on the
@@ -1593,6 +1632,7 @@ impl TryFrom<String> for ImageFeature {
             "xfs-data-partition" => Ok(ImageFeature::XfsDataPartition),
             "erofs-root-partition" => Ok(ImageFeature::ErofsRootPartition),
             "uefi-secure-boot" => Ok(ImageFeature::UefiSecureBoot),
+            "rust-bootloader" => Ok(ImageFeature::RustBootloader),
             "fips" => Ok(ImageFeature::Fips),
             "in-place-updates" => Ok(ImageFeature::InPlaceUpdates),
             "host-containers" => Ok(ImageFeature::HostContainers),
@@ -1640,6 +1680,7 @@ impl fmt::Display for ImageFeature {
             ImageFeature::XfsDataPartition => write!(f, "XFS_DATA_PARTITION"),
             ImageFeature::ErofsRootPartition => write!(f, "EROFS_ROOT_PARTITION"),
             ImageFeature::UefiSecureBoot => write!(f, "UEFI_SECURE_BOOT"),
+            ImageFeature::RustBootloader => write!(f, "RUST_BOOTLOADER"),
             ImageFeature::Fips => write!(f, "FIPS"),
             ImageFeature::InPlaceUpdates => write!(f, "IN_PLACE_UPDATES"),
             ImageFeature::HostContainers => write!(f, "HOST_CONTAINERS"),
@@ -1796,6 +1837,43 @@ mod test {
             "extra-3-kit".to_string(),
         ];
         assert_eq!(kit_list, expected);
+    }
+
+    #[test]
+    fn rust_bootloader_preserves_standard_ab_layout() {
+        let features = HashSet::from([
+            ImageFeature::RustBootloader,
+            ImageFeature::UefiSecureBoot,
+            ImageFeature::InPlaceUpdates,
+        ]);
+        let layout = standalone_image_layout(None, PartitionPlan::Split);
+        validate_image_features(&features, &layout, Some(&ImageFormat::Raw)).unwrap();
+        let resolved = resolved_image_layout(&layout, &features, Some(&ImageFormat::Raw));
+        assert!(matches!(resolved.partition_plan, PartitionPlan::Split));
+        assert_eq!(resolved.os_image_size_gib().0, layout.os_image_size_gib().0);
+    }
+
+    #[test]
+    fn rust_bootloader_requires_its_supported_profile() {
+        let layout = standalone_image_layout(None, PartitionPlan::Split);
+        let secure = HashSet::from([ImageFeature::RustBootloader, ImageFeature::UefiSecureBoot]);
+        for format in [ImageFormat::Uki, ImageFormat::Eif] {
+            assert!(validate_image_features(&secure, &layout, Some(&format)).is_err());
+        }
+        for feature in [
+            ImageFeature::EncryptedStorage,
+            ImageFeature::StandaloneImage,
+        ] {
+            let mut features = secure.clone();
+            features.insert(feature);
+            assert!(validate_image_features(&features, &layout, None).is_err());
+        }
+        assert!(validate_image_features(
+            &HashSet::from([ImageFeature::RustBootloader]),
+            &layout,
+            None
+        )
+        .is_err());
     }
 
     fn standalone_image_layout(os_size: Option<u16>, plan: PartitionPlan) -> ImageLayout {
