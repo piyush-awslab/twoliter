@@ -63,6 +63,7 @@ targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 advisory-checker = { version = "0.1", path = "tools/advisory-checker", artifact = [ "bin:advisory-checker" ] }
 amispec = { version = "0.1", path = "tools/amispec" }
 bootconfig = { version = "0.1", path = "tools/bootconfig" }
+bottlerocket-boot-policy = { version = "0.1", git = "https://github.com/piyush-awslab/bottlerocket-kernel-kit", rev = "9f2d95133706e10a321707d5b8b62c868d447ada" }
 bottlerocket-variant = { version = "0.1", path = "tools/bottlerocket-variant" }
 buildsys = { version = "0.1", path = "tools/buildsys", lib = true, artifact = [ "bin:buildsys" ] }
 buildsys-config = { version = "0.1", path = "tools/buildsys-config" }

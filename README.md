@@ -2,6 +2,7 @@
 
 A build tool for creating custom [Bottlerocket] variants.
 See the [design doc] describing how Twoliter works.
+The experimental [Rust bootloader image feature](docs/rust-bootloader.md) uses the standard partition layout and update artifacts.
 We welcome ideas and requirements in the form of issues and comments!
 
 [Bottlerocket]: https://github.com/bottlerocket-os/bottlerocket
