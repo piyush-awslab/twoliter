@@ -20,6 +20,8 @@ The PRIVATE partition retains the opaque `bootconfig.data` initrd for kernel and
 Ordinary OS updates continue to leave the installed ESP unchanged.
 
 The signing profile contains a `bootloader-sign` identity issued by the firmware `db` CA.
+For an otherwise complete local profile, the build adds this identity with the existing `db` key.
+The existing trust keys, certificates, and firmware variables remain unchanged.
 The `code-sign` identity remains issued by the separate vendor CA.
 Local profiles provide both identities' `.key` and `.crt` files.
 AWS profiles configure `bootloader-sign-key` and `code-sign-key` tokens in `kms-sign.json`.

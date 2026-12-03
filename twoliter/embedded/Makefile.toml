@@ -733,6 +733,22 @@ for f in "${required_files[@]}" ; do
   [ -s "${profile}/${f}" ] && let found+=1
 done
 
+if [ "${signing_profile}" == "rust-bootloader" ] && \
+   [ "${found}" -eq "$(( expected - 1 ))" ] && \
+   [ ! -s "${profile}/kms-sign.json" ] && \
+   [ -s "${profile}/code-sign.key" ] && \
+   [ -s "${profile}/code-sign.crt" ] && \
+   [ ! -e "${profile}/bootloader-sign.key" ] && \
+   [ ! -L "${profile}/bootloader-sign.key" ] && \
+   [ ! -e "${profile}/bootloader-sign.crt" ] && \
+   [ ! -L "${profile}/bootloader-sign.crt" ] ; then
+  "${BUILDSYS_SBKEYS_DIR}/generate-local-sbkeys" \
+    --sdk-image "${TLPRIVATE_SDK_IMAGE}" \
+    --output-dir "${profile}" \
+    --add-bootloader-key || exit 1
+  let found+=1
+fi
+
 if [ "${found}" -eq "${expected}" ] ; then
   exit 0
 fi
