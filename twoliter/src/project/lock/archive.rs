@@ -95,9 +95,7 @@ impl OCIArchive {
         // Read the manifest so we can get the layer digests
         trace!(from = %digest_uri, "Extracting layer digests from image manifest");
         let digest = index
-            .manifests
-            .first()
-            .context("empty oci image")?
+            .manifest_for_digest(&self.digest)?
             .digest
             .replace(':', "/");
         let manifest_bytes = read(self.archive_path().join(format!("blobs/{digest}")))
