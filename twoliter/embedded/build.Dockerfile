@@ -252,6 +252,7 @@ ARG VARIANT_RUNTIME
 ARG VARIANT_FAMILY
 ARG VARIANT_FLAVOR
 ARG UEFI_SECURE_BOOT
+ARG RUST_BOOTLOADER
 ARG XFS_DATA_PARTITION
 ARG EROFS_ROOT_PARTITION
 ARG IN_PLACE_UPDATES
@@ -282,6 +283,7 @@ RUN \
    && echo -e -n "${FIPS:+%bcond_without fips\n}" >> "${RPM_BCONDS}" \
    && echo -e -n "${NVIDIA_DUAL_BRANCH:+%bcond_without nvidia_dual_branch\n}" >> "${RPM_BCONDS}" \
    && echo -e -n "${UEFI_SECURE_BOOT:+%bcond_without uefi_secure_boot\n}" >> "${RPM_BCONDS}" \
+   && echo -e -n "${RUST_BOOTLOADER:+%bcond_without rust_bootloader\n}" >> "${RPM_BCONDS}" \
    && echo -e -n "${XFS_DATA_PARTITION:+%bcond_without xfs_data_partition\n}" >> "${RPM_BCONDS}" \
    && echo -e -n "${EROFS_ROOT_PARTITION:+%bcond_without erofs_root_partition\n}" >> "${RPM_BCONDS}" \
    && echo -e -n "${IN_PLACE_UPDATES:+%bcond_without in_place_updates\n}" >> "${RPM_BCONDS}" \
@@ -415,6 +417,7 @@ ARG EIF_KERNEL_FORMAT
 ARG XFS_DATA_PARTITION
 ARG EROFS_ROOT_PARTITION
 ARG UEFI_SECURE_BOOT
+ARG RUST_BOOTLOADER
 ARG IN_PLACE_UPDATES
 ARG ENCRYPTED_STORAGE
 ARG EPHEMERAL_ENCRYPTION_KEYS
@@ -451,6 +454,8 @@ RUN --mount=target=/host \
     --mount=type=secret,id=KEK.crt,target=/root/sbkeys/KEK.crt \
     --mount=type=secret,id=db.crt,target=/root/sbkeys/db.crt \
     --mount=type=secret,id=vendor.crt,target=/root/sbkeys/vendor.crt \
+    --mount=type=secret,id=bootloader-sign.key,target=/root/sbkeys/bootloader-sign.key \
+    --mount=type=secret,id=bootloader-sign.crt,target=/root/sbkeys/bootloader-sign.crt \
     --mount=type=secret,id=shim-sign.key,target=/root/sbkeys/shim-sign.key \
     --mount=type=secret,id=shim-sign.crt,target=/root/sbkeys/shim-sign.crt \
     --mount=type=secret,id=code-sign.key,target=/root/sbkeys/code-sign.key \
@@ -487,6 +492,7 @@ RUN --mount=target=/host \
         ${XFS_DATA_PARTITION:+--with-xfs-data-partition=yes} \
         ${EROFS_ROOT_PARTITION:+--with-erofs-root-partition=yes} \
         ${UEFI_SECURE_BOOT:+--with-uefi-secure-boot=yes} \
+        ${RUST_BOOTLOADER:+--with-rust-bootloader=yes} \
         ${IN_PLACE_UPDATES:+--with-in-place-updates=yes} \
         ${ENCRYPTED_STORAGE:+--with-encrypted-storage=yes} \
         ${EPHEMERAL_ENCRYPTION_KEYS:+--with-ephemeral-encryption-keys=yes} \
@@ -509,6 +515,7 @@ RUN --mount=target=/host \
         ${XFS_DATA_PARTITION:+--with-xfs-data-partition=yes} \
         ${EROFS_ROOT_PARTITION:+--with-erofs-root-partition=yes} \
         ${UEFI_SECURE_BOOT:+--with-uefi-secure-boot=yes} \
+        ${RUST_BOOTLOADER:+--with-rust-bootloader=yes} \
         ${IN_PLACE_UPDATES:+--with-in-place-updates=yes} \
         ${ENCRYPTED_STORAGE:+--with-encrypted-storage=yes} \
         ${EPHEMERAL_ENCRYPTION_KEYS:+--with-ephemeral-encryption-keys=yes} \
@@ -635,6 +642,7 @@ ARG PARTITION_PLAN
 ARG OS_IMAGE_PUBLISH_SIZE_GIB
 ARG DATA_IMAGE_PUBLISH_SIZE_GIB
 ARG UEFI_SECURE_BOOT
+ARG RUST_BOOTLOADER
 ARG EROFS_ROOT_PARTITION
 ARG IN_PLACE_UPDATES
 ARG STANDALONE_IMAGE
@@ -660,6 +668,8 @@ RUN --mount=target=/host \
     --mount=type=secret,id=KEK.crt,target=/root/sbkeys/KEK.crt \
     --mount=type=secret,id=db.crt,target=/root/sbkeys/db.crt \
     --mount=type=secret,id=vendor.crt,target=/root/sbkeys/vendor.crt \
+    --mount=type=secret,id=bootloader-sign.key,target=/root/sbkeys/bootloader-sign.key \
+    --mount=type=secret,id=bootloader-sign.crt,target=/root/sbkeys/bootloader-sign.crt \
     --mount=type=secret,id=shim-sign.key,target=/root/sbkeys/shim-sign.key \
     --mount=type=secret,id=shim-sign.crt,target=/root/sbkeys/shim-sign.crt \
     --mount=type=secret,id=code-sign.key,target=/root/sbkeys/code-sign.key \
@@ -699,6 +709,7 @@ RUN --mount=target=/host \
       --ovf-template="/bypass/variants/${VARIANT_NAME}/template.ovf" \
       ${EROFS_ROOT_PARTITION:+--with-erofs-root-partition=yes} \
       ${UEFI_SECURE_BOOT:+--with-uefi-secure-boot=yes} \
+      ${RUST_BOOTLOADER:+--with-rust-bootloader=yes} \
       ${IN_PLACE_UPDATES:+--with-in-place-updates=yes} \
       $([ "${IMAGE_FORMAT}" = "uki" ] && echo "--with-uki-image=yes") \
       --with-standalone-image="${STANDALONE_IMAGE:-no}" \

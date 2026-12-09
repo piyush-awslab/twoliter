@@ -1,15 +1,23 @@
-use super::fetch_fd;
-
-use anyhow::{bail, Context, Result};
+use super::{fetch_fd, MIN_FD};
+use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
-use daemonize::{Daemonize, Outcome};
-use futures::{Future, StreamExt};
+use futures::StreamExt;
 use inotify::{Inotify, WatchMask};
-use log::{error, info, trace};
-use std::os::fd::{AsFd, AsRawFd};
+use log::{info, warn};
+use nix::unistd::setsid;
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 use std::{env, process};
 use tokio::fs;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio::time::timeout;
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const READY: [u8; 4] = *b"LINK";
 
 /// Retrieve a file descriptor from an abstract socket, and set up a
 /// symlink to it that provides access to subsequent processes until
@@ -26,185 +34,239 @@ pub(crate) struct Link {
 }
 
 impl Link {
-    /// Retrieve the file descriptor, then spawn a background process to create the link so that it
-    /// survives the return of the foreground process.
     pub(crate) async fn execute(&self) -> Result<()> {
-        // Remove the existing symlink, if present.
-        if self.target.is_symlink() {
-            fs::remove_file(&self.target).await.with_context(|| {
-                format!("failed to clean up symlink for {}", self.target.display())
-            })?;
+        let target = env::current_dir()
+            .context("failed to read current directory")?
+            .join(&self.target);
+        match fs::symlink_metadata(&target).await {
+            Ok(metadata) if metadata.is_symlink() => {
+                fs::remove_file(&target).await.with_context(|| {
+                    format!("failed to clean up symlink for {}", target.display())
+                })?;
+            }
+            Ok(_) => bail!("found existing file or directory at {}", target.display()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to inspect target {}", target.display()));
+            }
         }
 
-        // If the target still exists, do not proceed.
-        if self.target.exists() {
-            bail!(
-                "found existing file or directory at {}",
+        let parent = parent_dir(&target)?;
+        let log_path = parent.join("pipesys-link.log");
+        let log_file = fs::File::create(&log_path)
+            .await
+            .with_context(|| format!("failed to create log {}", log_path.display()))?
+            .into_std()
+            .await;
+        let executable = env::current_exe().context("failed to locate pipesys executable")?;
+        let child = Command::new(executable)
+            .arg("link-worker")
+            .arg("--fd-socket")
+            .arg(&self.fd_socket)
+            .arg("--target")
+            .arg(&target)
+            .current_dir(parent)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(log_file)
+            .spawn()
+            .context("failed to start link worker")?;
+
+        PendingChild(Some(child))
+            .wait_ready(&target, STARTUP_TIMEOUT)
+            .await
+            .with_context(|| {
+                format!(
+                    "link worker failed for {}; see {}",
+                    target.display(),
+                    log_path.display()
+                )
+            })
+    }
+
+    pub(crate) async fn run_worker(&self) -> Result<()> {
+        setsid().context("failed to create link worker session")?;
+        let socket = self.fd_socket.clone();
+        let dir_fd = tokio::task::spawn_blocking(move || fetch_fd(&socket))
+            .await
+            .context("failed to join file descriptor request")??;
+        let inotify = inotify_init(&self.target)?;
+        let fd = dir_fd.as_raw_fd();
+        let source = PathBuf::from(format!("/proc/{}/fd/{fd}", process::id()));
+        fs::symlink(&source, &self.target).await.with_context(|| {
+            format!(
+                "failed to symlink {} to {}",
+                source.display(),
                 self.target.display()
             )
-        }
-
-        // Retrieve the path file descriptor.
-        let dir_fd = fetch_fd(&self.fd_socket)?;
-
-        // Create a log file for the background process.
-        let parent_dir = parent_dir(&self.target)?;
-        let log_file = parent_dir.join("pipesys-link.log");
-        let (stdout, stderr) = output_streams(&log_file).await.with_context(|| {
-            format!("failed to create output streams for {}", log_file.display())
         })?;
+        info!(
+            "symlinked {} to {}",
+            self.target.display(),
+            source.display()
+        );
 
-        // After we daemonize, we need to avoid returning back to the caller since the async
-        // runtime and associated state are no longer valid.
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                if let Outcome::Child(res) = Daemonize::new()
-                    .stdout(stdout)
-                    .stderr(stderr)
-                    .working_directory(parent_dir)
-                    .execute()
-                {
-                    if let Err(e) = res {
-                        error!("failed to daemonize: {e}");
-                        std::process::exit(1);
-                    }
-
-                    trace!("daemonized!");
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_io()
-                        .build()
-                        .expect("failed to build runtime");
-
-                    rt.block_on(async {
-                        if let Err(e) = self.manage_symlink(dir_fd).await {
-                            error!("failed to manage symlink: {e}");
-                            std::process::exit(1);
-                        }
-                    });
-
-                    info!("done");
-                    std::process::exit(0);
-                }
-            });
-        });
-
-        self.wait_for_symlink().await
+        let result = async {
+            ensure!(
+                owns_link(&self.target, &source).await?,
+                "link was replaced before readiness"
+            );
+            let mut stdout = tokio::io::stdout();
+            stdout.write_all(&READY).await?;
+            stdout.write_all(&fd.to_be_bytes()).await?;
+            stdout.flush().await.context("failed to report readiness")?;
+            wait_for_replacement(inotify, &self.target, &source).await
+        }
+        .await;
+        drop(dir_fd);
+        result
     }
+}
 
-    /// The parent (foreground) process waits until the symlink is created.
-    async fn wait_for_symlink(&self) -> Result<()> {
-        let inotify = inotify_init(&self.target, WatchMask::CREATE)?;
-        inotify_wait(inotify, &self.target, &symlink_found).await
-    }
+#[derive(Debug)]
+struct PendingChild(Option<Child>);
 
-    /// The child (background) process creates the symlink. Since it will be invalidated when the
-    /// process exits, wait until the external caller removes it before returning.
-    async fn manage_symlink(&self, dir_fd: impl AsFd) -> Result<()> {
-        let inotify = inotify_init(&self.target, WatchMask::DELETE)?;
-
-        // Create the symlink.
-        let pid = process::id();
-        let raw_dir_fd = dir_fd.as_fd().as_raw_fd();
-        let source = format!("/proc/{pid}/fd/{raw_dir_fd}");
-        fs::symlink(&source, &self.target)
+impl PendingChild {
+    async fn wait_ready(mut self, target: &Path, deadline: Duration) -> Result<()> {
+        let result = timeout(deadline, self.accept_readiness(target))
             .await
-            .with_context(|| format!("failed to symlink {source} to {}", self.target.display()))?;
-        info!("symlinked {} to {source}", self.target.display());
-
-        inotify_wait(inotify, &self.target, &symlink_not_found).await
-    }
-}
-
-/// Choose a plausible parent directory. For an absolute path, the parent should be available. For
-/// a relative path, assume the current process directory is intended.
-fn parent_dir(path: &Path) -> Result<PathBuf> {
-    if path.is_absolute() {
-        if let Some(parent) = path.parent() {
-            return Ok(parent.to_path_buf());
+            .context("timed out waiting for link worker readiness")
+            .and_then(|result| result);
+        if let Err(error) = result {
+            if let Some(child) = &mut self.0 {
+                child
+                    .start_kill()
+                    .context("failed to terminate pending link worker")?;
+                let status = child
+                    .wait()
+                    .await
+                    .context("failed to reap pending link worker")?;
+                return Err(error.context(format!("link worker exited with {status}")));
+            }
+            return Err(error);
         }
-    } else if let Ok(current) = env::current_dir() {
-        return Ok(current);
+        self.0.take();
+        Ok(())
     }
-    bail!("failed to find parent directory for {}", path.display());
-}
 
-/// Helper function to create stdout and stderr streams with the same file storage.
-async fn output_streams(path: &Path) -> Result<(std::fs::File, std::fs::File)> {
-    let stdout = fs::File::create(path).await?;
-    let stderr = stdout.try_clone().await?;
-    Ok((stdout.into_std().await, stderr.into_std().await))
-}
-
-/// Returns true if a symlink exists at the path, and false otherwise.
-async fn symlink_found(path: &Path) -> bool {
-    let res = fs::symlink_metadata(path)
-        .await
-        .with_context(|| format!("failed to query metadata for {}", path.display()));
-
-    if let Ok(m) = res {
-        if m.is_symlink() {
-            trace!("found symlink for {}", path.display());
-            return true;
+    async fn accept_readiness(&mut self, target: &Path) -> Result<()> {
+        let child = self.0.as_mut().context("missing pending link worker")?;
+        let pid = child.id().context("missing link worker PID")?;
+        let mut stdout = child.stdout.take().context("missing readiness stream")?;
+        let mut response = [0; 8];
+        tokio::select! {
+            biased;
+            status = child.wait() => {
+                bail!("link worker exited before readiness with {}", status?);
+            }
+            result = stdout.read_exact(&mut response) => {
+                result.context("failed to read link worker readiness")?;
+            }
         }
+        let [l, i, n, k, a, b, c, d] = response;
+        ensure!([l, i, n, k] == READY, "invalid link worker readiness");
+        let fd = i32::from_be_bytes([a, b, c, d]);
+        ensure!(fd >= MIN_FD, "invalid link worker descriptor {fd}");
+        let source = PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
+        ensure!(
+            owns_link(target, &source).await?,
+            "link does not belong to worker {pid}"
+        );
+        if let Some(status) = child.try_wait().context("failed to check link worker")? {
+            bail!("link worker exited before readiness with {status}");
+        }
+        Ok(())
     }
-
-    trace!("no symlink found for {}", path.display());
-    false
 }
 
-/// Returns false if a symlink exists at the path, and true otherwise.
-async fn symlink_not_found(path: &Path) -> bool {
-    !symlink_found(path).await
-}
-
-/// Initialize an inotify instance with the requested watch mask.
-fn inotify_init(path: &Path, watch_mask: WatchMask) -> Result<Inotify> {
-    let parent_dir = parent_dir(path)?;
-
-    let inotify = Inotify::init().with_context(|| "failed to initialize inotify")?;
-    inotify
-        .watches()
-        .add(&parent_dir, watch_mask)
-        .with_context(|| format!("failed to add watch for {}", parent_dir.display()))?;
-
-    Ok(inotify)
-}
-
-/// Wait for inotify events until the provided function returns true.
-async fn inotify_wait<'a, F>(
-    watcher: Inotify,
-    path: &'a Path,
-    check: &dyn Fn(&'a Path) -> F,
-) -> Result<()>
-where
-    F: Future<Output = bool> + 'a,
-{
-    // Check whether the provided function succeeds right away, in case the watched file was
-    // created or removed before the inotify watch could be started.
-    if check(path).await {
-        return Ok(());
-    }
-
-    let file_name = path
-        .file_name()
-        .with_context(|| format!("failed to find file name for {}", path.display()))?;
-
-    let mut buf = [0; 256];
-    let mut event_stream = watcher
-        .into_event_stream(&mut buf)
-        .with_context(|| "failed to get event stream")?;
-
-    while let Some(event) = event_stream.next().await {
-        let event = event.with_context(|| "failed to read event".to_string())?;
-        if let Some(event_file_name) = event.name {
-            if event_file_name == file_name {
-                trace!("found event for {}", path.display());
-                if check(path).await {
-                    return Ok(());
-                }
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            // Cancellation cannot await reaping. Tokio retains the terminated child for reaping.
+            if let Err(error) = child.start_kill() {
+                warn!("failed to terminate pending link worker: {error}");
             }
         }
     }
+}
 
-    bail!("failed to observe event for {}", path.display())
+fn parent_dir(path: &Path) -> Result<&Path> {
+    path.parent()
+        .with_context(|| format!("failed to find parent directory for {}", path.display()))
+}
+
+async fn owns_link(target: &Path, source: &Path) -> Result<bool> {
+    match fs::read_link(target).await {
+        Ok(current) => Ok(current == source),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+            Ok(false)
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to read link {}", target.display()))
+        }
+    }
+}
+
+fn inotify_init(path: &Path) -> Result<Inotify> {
+    let parent = parent_dir(path)?;
+    let inotify = Inotify::init().context("failed to initialize inotify")?;
+    inotify
+        .watches()
+        .add(
+            parent,
+            WatchMask::DELETE | WatchMask::MOVED_FROM | WatchMask::MOVED_TO | WatchMask::CREATE,
+        )
+        .with_context(|| format!("failed to add watch for {}", parent.display()))?;
+    Ok(inotify)
+}
+
+async fn wait_for_replacement(watcher: Inotify, target: &Path, source: &Path) -> Result<()> {
+    if !owns_link(target, source).await? {
+        return Ok(());
+    }
+    let file_name = target
+        .file_name()
+        .with_context(|| format!("failed to find file name for {}", target.display()))?;
+    let mut buf = [0; 1024];
+    let mut events = watcher
+        .into_event_stream(&mut buf)
+        .context("failed to get event stream")?;
+    while let Some(event) = events.next().await {
+        let event = event.context("failed to read event")?;
+        if event.name.as_deref() == Some(file_name) && !owns_link(target, source).await? {
+            return Ok(());
+        }
+    }
+    bail!("failed to observe replacement of {}", target.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::sleep;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_startup_terminates_and_reaps_the_pending_child() {
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let target = tempfile::tempdir().unwrap().path().join("target");
+        let result = timeout(
+            Duration::from_millis(100),
+            PendingChild(Some(child)).wait_ready(&target, STARTUP_TIMEOUT),
+        )
+        .await;
+        assert!(result.is_err());
+        timeout(Duration::from_secs(5), async {
+            while fs::try_exists(format!("/proc/{pid}")).await.unwrap() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled startup left its child behind");
+    }
 }

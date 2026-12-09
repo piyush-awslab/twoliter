@@ -34,6 +34,12 @@ Provides: %{_cross_os}image-feature(uefi-secure-boot)
 Provides: %{_cross_os}image-feature(no-uefi-secure-boot)
 %endif
 
+%if %{with rust_bootloader}
+Provides: %{_cross_os}image-feature(rust-bootloader)
+%else
+Provides: %{_cross_os}image-feature(no-rust-bootloader)
+%endif
+
 Provides: %{_cross_os}image-feature(systemd-networkd)
 
 %if %{with xfs_data_partition}

@@ -146,6 +146,60 @@ impl Deref for Uki {
     }
 }
 
+/// The signed loader marker distinguishes direct Rust boot from shim and UKI.
+#[derive(Debug, Clone)]
+pub struct RustBootloader(PeImage);
+
+impl RustBootloader {
+    pub fn from_pe(pe: PeImage) -> Result<std::result::Result<Self, PeImage>> {
+        let Some(marker) = pe.section(".brboot") else {
+            return Ok(Err(pe));
+        };
+        ensure_whatever!(
+            marker == b"BRBOOT\0\0\x01\0\0\0\0\0\0\0",
+            "invalid Rust bootloader marker"
+        );
+        for name in [".brboot", ".brcfg", ".brvend"] {
+            ensure_whatever!(
+                pe.sections()
+                    .filter(|(section, _)| *section == name)
+                    .count()
+                    == 1,
+                "missing or duplicated Rust section '{name}'"
+            );
+        }
+        for name in [".brcfg", ".brvend"] {
+            let payload = pe.required_section(name)?;
+            ensure_whatever!(
+                payload.len() == 16388,
+                "invalid Rust trust section '{name}' size"
+            );
+            let size = u32::from_le_bytes(
+                *payload
+                    .first_chunk::<4>()
+                    .whatever_context("missing Rust trust length")?,
+            );
+            ensure_whatever!(
+                (1..=16384).contains(&size),
+                "empty or oversized Rust trust section '{name}'"
+            );
+        }
+        ensure_whatever!(
+            !UKI_MARKERS.iter().any(|name| pe.section(name).is_some()),
+            "Rust bootloader also contains UKI sections"
+        );
+        Ok(Ok(Self(pe)))
+    }
+}
+
+impl Deref for RustBootloader {
+    type Target = PeImage;
+
+    fn deref(&self) -> &PeImage {
+        &self.0
+    }
+}
+
 /// Shim: a PE image carrying the vendor certificate and SBAT level it measures.
 #[derive(Debug, Clone)]
 pub struct Shim {
@@ -388,6 +442,60 @@ pub(crate) mod tests {
             image.resize(offset + raw_size, 0);
         }
         image
+    }
+
+    pub(crate) fn build_test_rust_loader() -> Vec<u8> {
+        let mut trust = vec![0u8; 16388];
+        trust[..4].copy_from_slice(&1u32.to_le_bytes());
+        trust[4] = 42;
+        build_test_pe(
+            0x8664,
+            &[
+                (".brboot", b"BRBOOT\0\0\x01\0\0\0\0\0\0\0"),
+                (".brcfg", &trust),
+                (".brvend", &trust),
+            ],
+        )
+    }
+
+    #[test]
+    fn rust_loader_requires_exact_marker_and_both_trust_sections() {
+        let pe = PeImage::parse(&build_test_rust_loader()).unwrap();
+        assert!(RustBootloader::from_pe(pe).unwrap().is_ok());
+        let shim = PeImage::parse(&build_test_shim()).unwrap();
+        assert!(RustBootloader::from_pe(shim).unwrap().is_err());
+        for marker in [b"BRBOOT\0\0\x02\0\0\0\0\0\0\0".as_slice(), b""] {
+            let pe = PeImage::parse(&build_test_pe(0x8664, &[(".brboot", marker)])).unwrap();
+            assert!(RustBootloader::from_pe(pe).is_err());
+        }
+        let pe = PeImage::parse(&build_test_pe(
+            0x8664,
+            &[(".brboot", b"BRBOOT\0\0\x01\0\0\0\0\0\0\0")],
+        ))
+        .unwrap();
+        assert!(RustBootloader::from_pe(pe).is_err());
+    }
+
+    #[test]
+    fn rust_loader_rejects_ambiguous_and_invalid_trust_sections() {
+        let original = PeImage::parse(&build_test_rust_loader()).unwrap();
+        for name in [".brcfg", ".brvend"] {
+            for (bytes, length) in [(4, 1u32), (16388, 0), (16388, 16385)] {
+                let mut pe = original.clone();
+                let section = pe.sections.iter_mut().find(|(n, _)| n == name).unwrap();
+                section.1.resize(bytes, 0);
+                section.1[..4].copy_from_slice(&length.to_le_bytes());
+                assert!(RustBootloader::from_pe(pe).is_err());
+            }
+        }
+        for name in [".brboot", ".brcfg", ".brvend"] {
+            let mut pe = original.clone();
+            pe.sections.push((name.to_string(), Vec::new()));
+            assert!(RustBootloader::from_pe(pe).is_err());
+        }
+        let mut pe = original;
+        pe.sections.push((".linux".to_string(), vec![1]));
+        assert!(RustBootloader::from_pe(pe).is_err());
     }
 
     pub(crate) fn build_test_uki(machine: u16) -> Vec<u8> {

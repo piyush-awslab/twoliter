@@ -94,11 +94,10 @@ license-files = [
 
 
 [clarify.zstd-sys]
-# The zstd-sys rust crate is MIT OR Apache-2.0
-# zstd itself is BSD-3-Clause or GPL-2.0 (we choose BSD-3-Clause)
-expression = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+expression = "BSD-3-Clause AND BSD-2-Clause"
 license-files = [
     { path = "LICENSE", hash = 0xb5c3d706 },
+    { path = "LICENSE.BSD-2-Clause", hash = 0x62b79098 },
     { path = "LICENSE.BSD-3-Clause", hash = 0xdb27dc30 },
     { path = "zstd/COPYING", hash = 0x96841aa4 },
     { path = "zstd/LICENSE", hash = 0x3bfe1fb1 },

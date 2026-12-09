@@ -253,6 +253,9 @@ impl ImageResolver {
         info!("Resolving dependency image dependency '{}'.", self.image);
 
         let manifest_list = self.get_manifest(image_tool).await?;
+        let runtimes = manifest_list
+            .runtime_manifests()
+            .with_context(|| format!("invalid runtime manifests at {uri}"))?;
         let registry = uri
             .registry
             .as_ref()
@@ -272,11 +275,11 @@ impl ImageResolver {
         }
 
         debug!("Extracting kit metadata from OCI image");
-        let embedded_kit_metadata = stream::iter(manifest_list.manifests).then(|manifest| {
+        let embedded_kit_metadata = stream::iter(runtimes).then(|runtime| {
             let registry = registry.clone();
             let repo = uri.repo.clone();
             async move {
-                let image_uri = format!("{registry}/{repo}@{}", manifest.digest);
+                let image_uri = format!("{registry}/{repo}@{}", runtime.manifest.digest);
                 EncodedKitMetadata::try_from_image(&image_uri, image_tool).await
             }
         });
@@ -332,13 +335,8 @@ impl ImageResolver {
         let manifest_list = self.get_manifest(image_tool).await?;
         let docker_arch = DockerArchitecture::try_from(arch)?;
         let manifest = manifest_list
-            .manifests
-            .iter()
-            .find(|x| x.platform.as_ref().unwrap().architecture == docker_arch)
-            .cloned()
-            .context(format!(
-                "could not find image for architecture '{docker_arch}' at {uri}"
-            ))?;
+            .runtime_for(docker_arch)
+            .with_context(|| format!("failed to select runtime image at {uri}"))?;
 
         let registry = uri.registry.context("failed to resolve image registry")?;
         let oci_archive = OCIArchive::new(
@@ -362,7 +360,14 @@ impl ImageResolver {
 #[cfg(test)]
 mod test {
     use super::*;
-    use std::collections::HashMap;
+    use crate::project::{ArtifactVendor, Vendor};
+    use async_trait::async_trait;
+    use oci_cli_wrapper::ImageToolImpl;
+    use serde_json::{json, Value};
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use test_case::test_case;
 
     #[test]
     fn test_try_debug_image_metadata_succeeds() {
@@ -447,5 +452,404 @@ mod test {
             .unwrap(),
             "bar".to_string()
         );
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Requests {
+        configs: Vec<String>,
+        pulls: Vec<String>,
+    }
+
+    #[derive(Debug)]
+    struct RecordingImageTool {
+        manifest: Vec<u8>,
+        configs: HashMap<String, String>,
+        archive: BTreeMap<PathBuf, Vec<u8>>,
+        requests: Arc<Mutex<Requests>>,
+    }
+
+    #[async_trait]
+    impl ImageToolImpl for RecordingImageTool {
+        async fn get_manifest(&self, _uri: &str) -> oci_cli_wrapper::Result<Vec<u8>> {
+            Ok(self.manifest.clone())
+        }
+
+        async fn get_config(&self, uri: &str) -> oci_cli_wrapper::Result<ConfigView> {
+            self.requests.lock().unwrap().configs.push(uri.to_owned());
+            let encoded = self.configs.get(uri).expect("unexpected config request");
+            Ok(ConfigView {
+                labels: HashMap::from([(supported_kit_metadata_label(), encoded.clone())]),
+            })
+        }
+
+        async fn pull_oci_image(&self, path: &Path, uri: &str) -> oci_cli_wrapper::Result<()> {
+            self.requests.lock().unwrap().pulls.push(uri.to_owned());
+            assert!(!self.archive.is_empty(), "unexpected image pull");
+            for (relative_path, contents) in &self.archive {
+                let path = path.join(relative_path);
+                tokio::fs::create_dir_all(path.parent().unwrap())
+                    .await
+                    .map_err(|source| oci_cli_wrapper::error::Error::ArchiveExtract { source })?;
+                tokio::fs::write(path, contents)
+                    .await
+                    .map_err(|source| oci_cli_wrapper::error::Error::ArchiveExtract { source })?;
+            }
+            Ok(())
+        }
+
+        async fn push_oci_archive(&self, _path: &Path, _uri: &str) -> oci_cli_wrapper::Result<()> {
+            panic!("unexpected archive push");
+        }
+
+        async fn push_multi_platform_manifest(
+            &self,
+            _platform_images: Vec<(DockerArchitecture, String)>,
+            _uri: &str,
+        ) -> oci_cli_wrapper::Result<()> {
+            panic!("unexpected manifest push");
+        }
+    }
+
+    fn image_tool(
+        manifests: Vec<Value>,
+        configs: HashMap<String, String>,
+        archive: BTreeMap<PathBuf, Vec<u8>>,
+    ) -> (ImageTool, Arc<Mutex<Requests>>) {
+        let requests = Arc::new(Mutex::new(Requests::default()));
+        let tool = RecordingImageTool {
+            manifest: serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": manifests
+            }))
+            .unwrap(),
+            configs,
+            archive,
+            requests: Arc::clone(&requests),
+        };
+        (ImageTool::new(Box::new(tool)), requests)
+    }
+
+    fn resolver() -> ImageResolver {
+        let vendor = ValidIdentifier("test-vendor".to_owned());
+        ImageResolver::from_image(&ProjectImage {
+            image: Image {
+                name: ValidIdentifier("test-kit".to_owned()),
+                version: Version::new(1, 0, 0),
+                vendor: vendor.clone(),
+            },
+            vendor: ArtifactVendor::verbatim(
+                vendor,
+                Vendor {
+                    registry: "registry.example.test".to_owned(),
+                },
+            ),
+        })
+        .unwrap()
+    }
+
+    fn image_uri(digest: &str) -> String {
+        format!("registry.example.test/test-kit@{digest}")
+    }
+
+    fn runtime_descriptor(architecture: &str, digest: &str) -> Value {
+        json!({
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "size": 671,
+            "digest": digest,
+            "platform": {"architecture": architecture, "os": "linux"}
+        })
+    }
+
+    fn attestation_descriptor() -> Value {
+        let index: Value =
+            serde_json::from_str(include_str!("fixtures/attestation-index.json")).unwrap();
+        index["manifests"][1].clone()
+    }
+
+    fn encoded_metadata(version: &str) -> String {
+        base64::engine::general_purpose::STANDARD.encode(
+            serde_json::to_vec(&json!({
+                "name": "test-kit",
+                "version": version,
+                "sdk": {"name": "test-sdk", "vendor": "test-vendor", "version": "1.0.0"},
+                "kit": []
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test_case(false; "runtime first")]
+    #[test_case(true; "attestation first")]
+    #[tokio::test]
+    async fn resolve_reads_only_runtime_configs(reverse: bool) {
+        let mut manifests = vec![
+            runtime_descriptor("amd64", "sha256:amd"),
+            attestation_descriptor(),
+            runtime_descriptor("arm64", "sha256:arm"),
+        ];
+        if reverse {
+            manifests.reverse();
+        }
+        let expected_configs = if reverse {
+            vec![image_uri("sha256:arm"), image_uri("sha256:amd")]
+        } else {
+            vec![image_uri("sha256:amd"), image_uri("sha256:arm")]
+        };
+        let configs = expected_configs
+            .iter()
+            .map(|uri| (uri.clone(), encoded_metadata("1.0.0")))
+            .collect();
+        let (tool, requests) = image_tool(manifests, configs, BTreeMap::new());
+        let (locked, metadata) = resolver().resolve(&tool).await.unwrap();
+        let metadata = metadata.unwrap();
+        assert_eq!(locked.name.as_ref(), "test-kit");
+        assert_eq!(metadata.sdk.name.as_ref(), "test-sdk");
+        assert!(metadata.kits.is_empty());
+        assert_eq!(
+            *requests.lock().unwrap(),
+            Requests {
+                configs: expected_configs,
+                pulls: vec![],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_rejects_mismatched_runtime_metadata() {
+        let manifests = vec![
+            runtime_descriptor("amd64", "sha256:amd"),
+            attestation_descriptor(),
+            runtime_descriptor("arm64", "sha256:arm"),
+        ];
+        let configs = HashMap::from([
+            (image_uri("sha256:amd"), encoded_metadata("1.0.0")),
+            (image_uri("sha256:arm"), encoded_metadata("2.0.0")),
+        ]);
+        let (tool, requests) = image_tool(manifests, configs, BTreeMap::new());
+        let error = resolver().resolve(&tool).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Metadata does not match between images"));
+        assert_eq!(
+            *requests.lock().unwrap(),
+            Requests {
+                configs: vec![image_uri("sha256:amd"), image_uri("sha256:arm")],
+                pulls: vec![],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_resolution_skips_configs_after_runtime_validation() {
+        let index: Value =
+            serde_json::from_str(include_str!("fixtures/attestation-index.json")).unwrap();
+        let (tool, requests) = image_tool(
+            index["manifests"].as_array().unwrap().clone(),
+            HashMap::new(),
+            BTreeMap::new(),
+        );
+        let (_, metadata) = resolver()
+            .skip_metadata_retrieval()
+            .resolve(&tool)
+            .await
+            .unwrap();
+        assert!(metadata.is_none());
+        assert_eq!(*requests.lock().unwrap(), Requests::default());
+    }
+
+    #[test_case(false; "kit")]
+    #[test_case(true; "sdk")]
+    #[tokio::test]
+    async fn resolve_validates_all_descriptors_before_reading_configs(skip_metadata: bool) {
+        let cases = [
+            vec![attestation_descriptor()],
+            vec![
+                runtime_descriptor("amd64", "sha256:valid"),
+                runtime_descriptor("unknown", "sha256:invalid"),
+            ],
+            vec![
+                runtime_descriptor("amd64", "sha256:first"),
+                runtime_descriptor("amd64", "sha256:second"),
+            ],
+        ];
+        for manifests in cases {
+            let (tool, requests) = image_tool(manifests, HashMap::new(), BTreeMap::new());
+            let mut resolver = resolver();
+            if skip_metadata {
+                resolver = resolver.skip_metadata_retrieval();
+            }
+            assert!(resolver.resolve(&tool).await.is_err());
+            assert_eq!(*requests.lock().unwrap(), Requests::default());
+        }
+    }
+
+    fn archive_fixture() -> (Value, BTreeMap<PathBuf, Vec<u8>>) {
+        let payload = b"selected runtime artifact\n";
+        let mut layer = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len().try_into().unwrap());
+        header.set_mode(0o644);
+        header.set_cksum();
+        layer
+            .append_data(&mut header, "artifacts/runtime.txt", payload.as_slice())
+            .unwrap();
+        let layer = layer.into_inner().unwrap();
+        let layer_digest = format!("sha256:{:x}", sha2::Sha256::digest(&layer));
+        let config = b"{}";
+        let config_digest = format!("sha256:{:x}", sha2::Sha256::digest(config));
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config.len()
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": layer_digest,
+                "size": layer.len()
+            }]
+        }))
+        .unwrap();
+        let digest = format!("sha256:{:x}", sha2::Sha256::digest(&manifest));
+        let descriptor = json!({
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": digest,
+            "size": manifest.len()
+        });
+        let archive = BTreeMap::from([
+            (
+                PathBuf::from("index.json"),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 2,
+                    "manifests": [
+                        runtime_descriptor("amd64", "sha256:unrelated"),
+                        descriptor
+                    ]
+                }))
+                .unwrap(),
+            ),
+            (
+                PathBuf::from(format!("blobs/{}", digest.replace(':', "/"))),
+                manifest,
+            ),
+            (
+                PathBuf::from(format!("blobs/{}", config_digest.replace(':', "/"))),
+                config.to_vec(),
+            ),
+            (
+                PathBuf::from(format!("blobs/{}", layer_digest.replace(':', "/"))),
+                layer,
+            ),
+        ]);
+        (descriptor, archive)
+    }
+
+    #[test_case("x86_64", "amd64", false; "amd64 runtime first")]
+    #[test_case("x86_64", "amd64", true; "amd64 attestation first")]
+    #[test_case("aarch64", "arm64", false; "arm64 runtime first")]
+    #[test_case("aarch64", "arm64", true; "arm64 attestation first")]
+    #[tokio::test]
+    async fn extract_pulls_selected_digest_and_unpacks_its_platformless_archive(
+        requested: &str,
+        architecture: &str,
+        reverse: bool,
+    ) {
+        let (mut runtime, archive) = archive_fixture();
+        let digest = runtime["digest"].as_str().unwrap().to_owned();
+        runtime["platform"] = json!({"architecture": architecture, "os": "linux"});
+        let other_architecture = if architecture == "amd64" {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        let mut manifests = vec![
+            runtime,
+            attestation_descriptor(),
+            runtime_descriptor(other_architecture, "sha256:other"),
+        ];
+        if reverse {
+            manifests.reverse();
+        }
+        let (tool, requests) = image_tool(manifests, HashMap::new(), archive);
+        let output = tempfile::tempdir().unwrap();
+        resolver()
+            .extract(&tool, output.path(), requested)
+            .await
+            .unwrap();
+        let target = output.path().join("test-vendor/test-kit").join(requested);
+        assert_eq!(
+            tokio::fs::read(target.join("artifacts/runtime.txt"))
+                .await
+                .unwrap(),
+            b"selected runtime artifact\n"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(target.join("digest"))
+                .await
+                .unwrap(),
+            digest
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            Requests {
+                configs: vec![],
+                pulls: vec![image_uri(&digest)],
+            }
+        );
+    }
+
+    #[test_case(0; "requested digest missing")]
+    #[test_case(2; "requested digest duplicated")]
+    #[tokio::test]
+    async fn extract_rejects_archive_without_unique_requested_digest(copies: usize) {
+        let (mut runtime, mut archive) = archive_fixture();
+        let digest = runtime["digest"].as_str().unwrap().to_owned();
+        archive.insert(
+            PathBuf::from("index.json"),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "manifests": vec![runtime.clone(); copies]
+            }))
+            .unwrap(),
+        );
+        runtime["platform"] = json!({"architecture": "amd64", "os": "linux"});
+        let (tool, requests) = image_tool(vec![runtime], HashMap::new(), archive);
+        let output = tempfile::tempdir().unwrap();
+        assert!(resolver()
+            .extract(&tool, output.path(), "x86_64")
+            .await
+            .is_err());
+        assert!(!output
+            .path()
+            .join("test-vendor/test-kit/x86_64/artifacts/runtime.txt")
+            .exists());
+        assert_eq!(
+            *requests.lock().unwrap(),
+            Requests {
+                configs: vec![],
+                pulls: vec![image_uri(&digest)],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_rejects_ambiguous_runtime_before_pulling() {
+        let (tool, requests) = image_tool(
+            vec![
+                runtime_descriptor("amd64", "sha256:first"),
+                runtime_descriptor("amd64", "sha256:second"),
+            ],
+            HashMap::new(),
+            BTreeMap::new(),
+        );
+        let output = tempfile::tempdir().unwrap();
+        assert!(resolver()
+            .extract(&tool, output.path(), "x86_64")
+            .await
+            .is_err());
+        assert_eq!(*requests.lock().unwrap(), Requests::default());
     }
 }

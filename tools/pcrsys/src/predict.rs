@@ -161,8 +161,8 @@ pub(crate) mod test_support {
     use super::PcrContext;
     use crate::efi::EfiVars;
     use crate::gpt::PartitionTable;
-    use crate::image::{BootChain, BootPartitions, DiskImage, Grub};
-    use crate::pe::{PeImage, Shim, Uki};
+    use crate::image::{BootChain, BootPartitions, DiskImage, Grub, RustBoot};
+    use crate::pe::{PeImage, RustBootloader, Shim, Uki};
     use crate::platform::Platform;
     use bootconfig::{Bootconfig, GrubCmdline};
     use gptman::{GPTPartitionEntry, GPT};
@@ -210,6 +210,21 @@ pub(crate) mod test_support {
                 boot_b: None,
                 private: 3,
             },
+        }
+    }
+
+    pub fn mock_rust_boot() -> RustBoot {
+        let grub = mock_grub();
+        RustBoot {
+            loader: RustBootloader::from_pe(
+                PeImage::parse(&crate::pe::tests::build_test_rust_loader()).unwrap(),
+            )
+            .unwrap()
+            .unwrap(),
+            vmlinuz: grub.vmlinuz,
+            cmdline: grub.cmdline.to_string(),
+            bootconfig: grub.bootconfig,
+            partitions: grub.partitions,
         }
     }
 

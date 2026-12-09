@@ -231,6 +231,9 @@ pub(crate) struct RepackVariantArgs {
 /// Print the image format declared by a variant manifest
 #[derive(Debug, Parser)]
 pub(crate) struct VariantImageFormatArgs {
+    /// Print the signing profile kind instead of the image format.
+    #[arg(long)]
+    pub(crate) signing_profile: bool,
     /// Path to the variant's `Cargo.toml` manifest.
     #[arg(long)]
     pub(crate) variant_manifest: PathBuf,

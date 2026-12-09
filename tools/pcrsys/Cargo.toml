@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 bootconfig.workspace = true
+bottlerocket-boot-policy.workspace = true
 nutype = { workspace = true, features = ["serde"] }
 authenticode = { workspace = true, features = ["object"] }
 aws-config.workspace = true

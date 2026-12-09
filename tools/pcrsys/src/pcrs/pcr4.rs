@@ -1,4 +1,4 @@
-//! PCR 4: Boot Manager Code (shim, grub, vmlinuz or UKI)
+//! PCR 4: Boot manager code for GRUB, Rust loader, and UKI chains.
 
 use crate::error::Result;
 use crate::image::BootChain;
@@ -16,10 +16,13 @@ const ACTION_STRING: &str = "Calling EFI Application from Boot Option";
 ///
 /// AWS/Metal GRUB: action -> separator -> shim -> grub -> vmlinuz
 /// AWS UKI:        action -> separator -> UKI
+/// AWS/Metal Rust: action -> separator -> Rust loader -> vmlinuz
 /// VMware GRUB:    separator -> shim -> grub -> vmlinuz
 pub fn predict(ctx: &PcrContext) -> Result<Option<(PcrIndex, PcrRecord)>> {
     let images = match &ctx.image.boot {
         BootChain::Uki(uki) => vec![uki.authenticode()],
+        BootChain::Rust(boot) if boot.partitions.dual_bank() => return Ok(None),
+        BootChain::Rust(boot) => vec![boot.loader.authenticode(), boot.vmlinuz.authenticode()],
         BootChain::Grub(grub) if grub.partitions.dual_bank() => return Ok(None),
         BootChain::Grub(grub) => vec![
             grub.shim.authenticode(),
@@ -46,6 +49,25 @@ pub fn predict(ctx: &PcrContext) -> Result<Option<(PcrIndex, PcrRecord)>> {
 mod tests {
     use super::*;
     use crate::predict::test_support::{mock_uki, MockCtx};
+
+    #[test]
+    fn rust_boot_measures_loader_and_kernel_once() {
+        let mut boot = crate::predict::test_support::mock_rust_boot();
+        let expected = extend_pcr_separator(&extend_pcr_string(&PCR_INIT_VAL, ACTION_STRING));
+        let expected = extend_pcr(
+            &extend_pcr(&expected, boot.loader.authenticode()),
+            boot.vmlinuz.authenticode(),
+        );
+        let m = MockCtx::with_boot(BootChain::Rust(Box::new(boot)));
+        assert_eq!(
+            predict(&m.build(Platform::Aws)).unwrap().unwrap().1,
+            PcrRecord::new(expected)
+        );
+        boot = crate::predict::test_support::mock_rust_boot();
+        boot.partitions.boot_b = Some(4);
+        let m = MockCtx::with_boot(BootChain::Rust(Box::new(boot)));
+        assert!(predict(&m.build(Platform::Aws)).unwrap().is_none());
+    }
 
     #[test]
     fn test_predict_aws() {

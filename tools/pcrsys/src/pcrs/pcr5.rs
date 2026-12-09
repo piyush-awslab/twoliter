@@ -67,6 +67,7 @@ pub fn predict(ctx: &PcrContext) -> Result<Option<(PcrIndex, PcrRecord)>> {
             return Ok(Some((PcrIndex::Pcr5, PcrRecord::new(measure(gpt, &[])?))));
         }
         BootChain::Grub(grub) => &grub.partitions,
+        BootChain::Rust(boot) => &boot.partitions,
     };
 
     let boot_b_combos: &[(u8, u8, bool)] = if partitions.dual_bank() {
