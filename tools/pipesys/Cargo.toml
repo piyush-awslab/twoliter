@@ -9,13 +9,17 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive"] }
-daemonize.workspace = true
 env_logger.workspace = true
 futures.workspace = true
 log.workspace = true
-nix = { workspace = true, features = ["fs"] }
-tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread"] }
+nix = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "process", "rt-multi-thread", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 inotify.workspace = true
 uds = { workspace = true, features = ["tokio"] }
+
+[dev-dependencies]
+nix = { workspace = true, features = ["signal"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net"] }

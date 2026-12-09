@@ -129,7 +129,6 @@ clap = "4"
 coldsnap = { version = "0.11", default-features = false }
 coset = { version = "0.3", features = ["std"] }
 crc32fast = "1"
-daemonize = "0.5"
 darling = "0.23"
 duct = "1.1"
 env_logger = "0.11"

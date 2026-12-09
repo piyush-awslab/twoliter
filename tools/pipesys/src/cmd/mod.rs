@@ -2,7 +2,8 @@
 #[cfg_attr(not(target_os = "linux"), path = "non_linux_link.rs")]
 mod link;
 
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd};
 
 use self::link::Link;
 use pipesys::server::Server as Serve;
@@ -11,11 +12,7 @@ use anyhow::Result;
 #[cfg(target_os = "linux")]
 use anyhow::{ensure, Context};
 use clap::Parser;
-#[cfg(target_os = "linux")]
-use log::debug;
 use log::LevelFilter;
-#[cfg(target_os = "linux")]
-use nix::fcntl::{fcntl, F_DUPFD};
 
 const DEFAULT_LEVEL_FILTER: LevelFilter = LevelFilter::Info;
 
@@ -40,6 +37,10 @@ pub(crate) enum Subcommand {
 
     /// Link a directory file descriptor to the target path.
     Link(Link),
+
+    #[cfg(target_os = "linux")]
+    #[clap(hide = true)]
+    LinkWorker(Link),
 }
 
 /// Entrypoint for the `pipesys` command line program.
@@ -47,6 +48,8 @@ pub(super) async fn run(args: Args) -> Result<()> {
     match args.subcommand {
         Subcommand::Serve(serve_args) => serve_args.serve().await,
         Subcommand::Link(link_args) => link_args.execute().await,
+        #[cfg(target_os = "linux")]
+        Subcommand::LinkWorker(link_args) => link_args.run_worker().await,
     }
 }
 
@@ -99,21 +102,5 @@ fn fetch_fd(socket: &str) -> Result<OwnedFd> {
 
     // SAFETY: The file descriptor received over UDS via SCM_RIGHTS is duplicated by the kernel
     // and thus we own it. See the SCM_RIGHTS section of https://man7.org/linux/man-pages/man7/unix.7.html
-    let owned_fd = unsafe { OwnedFd::from_raw_fd(*fd) };
-
-    let dupfd = duplicate_fd(owned_fd)
-        .with_context(|| format!("failed to duplicate file descriptor {fd}"))?;
-    debug!("duplicated file descriptor {fd} to {}", dupfd.as_raw_fd());
-
-    Ok(dupfd)
-}
-
-/// Duplicate file descriptors without the CLOEXEC flag set.
-#[cfg(target_os = "linux")]
-fn duplicate_fd(fd: OwnedFd) -> Result<OwnedFd> {
-    let bfd = fd.as_fd();
-    let newfd = fcntl(bfd, F_DUPFD(MIN_FD))
-        .with_context(|| "failed to duplicate file descriptor".to_string())?;
-    // SAFETY: fcntl with F_DUPFD returns a new owned file descriptor
-    Ok(unsafe { OwnedFd::from_raw_fd(newfd) })
+    Ok(unsafe { OwnedFd::from_raw_fd(*fd) })
 }
