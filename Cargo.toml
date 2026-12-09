@@ -160,7 +160,7 @@ nix = "0.31"
 nonzero_ext = "0.3"
 num_cpus = "1"
 num-traits = "0.2"
-object = "0.39"
+object = { version = "0.39", default-features = false, features = ["pe", "read_core", "unaligned", "std"] }
 once_cell = "1.21"
 olpc-cjson = "0.1"
 pem = "3"
